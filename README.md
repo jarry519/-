@@ -1,0 +1,102 @@
+# 笔记本吧广告号提醒机器人
+
+很多人机账号（如「修机师傅」「修机林哥」「关注的」等）会在真人发的求助帖下刷广告引流。
+本脚本用你自己的贴吧账号，在**真人楼主发的帖子**下自动回复一条提醒，告诉大家这是广告。
+
+## 工作原理
+
+```
+定时扫描笔记本吧最近有回复的帖子（按最新回复排序）
+        │
+        ▼
+  过滤掉：置顶帖 / 自己发的帖子 / 人机自己开的引流帖（楼主用户名或标题含广告特征）
+        │
+        ▼
+  逐帖扫描回复（跳过楼主自己楼层），用关键词打分识别广告号（修机/师傅/维修/加V/私聊…）
+        │
+        ▼
+  命中 → 在该帖下用自己的账号回复一条提醒（默认 DRY_RUN，先只检测）
+```
+
+> 技术备注：读取用客户端接口 `c.tieba.baidu.com`（现在对**所有请求**都要求签名，签名方式为
+> 「业务参数 + `_client_id/_client_type/_client_version/_phone_imei` 一起排序拼 k=v，追加
+> 密钥 `tiebaclient!!!` 后取 MD5」）。**发帖**改用 [aiotieba](https://aiotieba.cc) 的现代
+> 客户端协议（与浏览器同款加密）——旧的网页/表单接口对脚本请求一律返回「用户没有权限」。
+
+## 第一步：填 Cookie（必做）
+
+1. 用浏览器登录 [tieba.baidu.com](https://tieba.baidu.com)。
+2. 按 `F12` → **应用 / Application** → **Cookie** → 选择 `https://tieba.baidu.com`。
+3. 复制 `BDUSS` 和 `STOKEN` 两条 Cookie 的**值**。
+4. 复制配置模板并填入：
+
+```bash
+cp config.example.py config.py
+```
+
+```python
+# config.py
+BDUSS = "你的BDUSS值"
+STOKEN = "你的STOKEN值"
+```
+
+> ⚠️ BDUSS 等于账号的登录凭证，等于密码。**config.py 已被 .gitignore 排除**，
+> 不会提交到 git，但也请勿发到网上或转发给别人。
+
+## 第二步：安装依赖（用 venv）
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+## 第三步：验证 Cookie
+
+```bash
+.venv/bin/python main.py --check-login
+```
+
+看到 `Cookie 有效，登录用户: xxx` 就说明可以用了。
+
+## 第四步：试运行（只检测，不发帖）
+
+```bash
+.venv/bin/python main.py --once
+```
+
+config.py 里 `DRY_RUN = True` 默认开启，日志里出现 `[dry-run] 本应发提醒: ...`
+说明检测命中，但**没有**真的发帖。确认检测准确后再把 `DRY_RUN` 改成 `False`。
+
+## 正式运行
+
+```bash
+.venv/bin/python main.py           # 持续巡检，默认每 5 分钟一轮
+.venv/bin/python main.py --once    # 只跑一轮
+```
+
+## 常用配置项（config.py）
+
+| 配置 | 说明 | 默认 |
+| --- | --- | --- |
+| `POLL_INTERVAL` | 每轮巡检间隔（秒） | 300 |
+| `THREAD_FRESH_HOURS` | 只处理最近 N 小时有回复的帖子 | 6 |
+| `SCAN_POST_PAGES` | 每个帖子最多扫多少页回复 | 3 |
+| `MAX_WARN_PER_DAY` | 每天最多发提醒条数 | 10 |
+| `MIN_REPLY_INTERVAL` | 两次提醒的最小间隔（秒） | 600 |
+| `MAX_ATTEMPTS` | 同一帖子最多尝试几次 | 3 |
+| `DRY_RUN` | 试运行开关 | True |
+| `WARNING_TEMPLATES` | 提醒文案（`{names}` 会被替换为广告号用户名） | — |
+
+检测规则都在 [detector.py](detector.py) 的 `USERNAME_STRONG` / `CONTENT_HIGH` / `CONTENT_MED`
+里，遇到新话术直接在列表里加词即可。
+
+## 风险提示（重要）
+
+- **回帖接口高风险**：发帖走 aiotieba 的 `add_post`，官方标注「高频率调用可能导致账号
+  永久封禁屏蔽」。已内置每日上限(10)和发帖间隔(10 分钟)，仍强烈建议：先用小号试跑、
+  用 `DRY_RUN` 观察检测效果、不要随意调高 `MAX_WARN_PER_DAY`。
+- **Cookie 会过期**：BDUSS/STOKEN 失效后 `--check-login` 会报错，重新抓取即可。
+- **接口可能变动**：贴吧接口和签名算法可能随时调整，关注 [aiotieba](https://aiotieba.cc)
+  项目的更新，必要时 `pip install -U aiotieba`。
+- **只提醒、不辱骂**：本工具只发客观提醒，不攻击广告号，避免引战。
+- 本项目仅供学习交流与防骗提醒使用。
