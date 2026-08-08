@@ -21,7 +21,7 @@ import sys
 import time
 
 import config
-from detector import clean_html, is_suspicious_thread, scan_thread_posts
+from detector import clean_html, find_existing_warning, is_suspicious_thread, scan_thread_posts
 from state_store import StateStore
 from tieba_client import TiebaClient, TiebaError
 
@@ -39,11 +39,53 @@ def setup_logging() -> None:
     )
 
 
-def build_warning(names: list) -> str:
-    template = random.choice(config.WARNING_TEMPLATES)
-    body = template.format(names="、".join(n for n in names if n) or "这些广告号")
+def analyze_matches(matches: list) -> tuple:
+    """从命中的广告回复中提取广告号名单与命中的关键词类别（有序去重）。
+
+    类别对应 config.WARNING_BY_KEYWORD 的键，未命中专属关键词时为"通用"。
+    """
+    names = [m["username"] for m in matches]
+    hit_kws = []
+    for m in matches:
+        for hit in m.get("hits") or []:
+            if hit.startswith("文案:"):
+                hit_kws.append(hit[len("文案:"):])
+    categories = []
+    for kw in getattr(config, "WARNING_BY_KEYWORD", {}):
+        if any(kw in h or h in kw for h in hit_kws) and kw not in categories:
+            categories.append(kw)
+    if not categories:
+        categories = ["通用"]
+    return names, categories
+
+
+def build_warning(category: str, names: list, ad_content: str = "") -> str:
+    """按广告类别生成提醒文案。
+
+    开启 USE_AI_REPLY 且有广告内容时，用 DeepSeek 生成正文（失败回退模板）；
+    否则用对应类别的模板文案。通用类别用兜底模板，专属类别用对应文案。
+    """
+    body = ""
+    if getattr(config, "USE_AI_REPLY", False) and ad_content:
+        try:
+            from ai_client import generate_warning
+            body = generate_warning(ad_content, "、".join(n for n in names if n) or "这些广告号", category)
+        except Exception as exc:
+            logger.warning("AI 生成文案失败，回退模板: %s", exc)
+            body = ""
+    if not body:
+        if category == "通用":
+            templates = config.WARNING_TEMPLATES
+        else:
+            templates = config.WARNING_BY_KEYWORD.get(category) or config.WARNING_TEMPLATES
+        template = random.choice(templates)
+        body = template.format(names="、".join(n for n in names if n) or "这些广告号")
     suffix = getattr(config, "TEMPLATE_SUFFIX", "")
-    return body + suffix if suffix else body
+    cta = getattr(config, "TEMPLATE_CTA", "")
+    text = body + (suffix if suffix else "")
+    if cta:
+        text += cta
+    return text
 
 
 def post_reply(fname: str, tid: int, content: str) -> tuple:
@@ -116,7 +158,7 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
         title = clean_html(thread.get("title") or "")[:60]
         author = thread.get("_author_name") or ""
 
-        if state.is_warned(tid):
+        if state.is_warned(tid):  # 已提醒过的帖子直接跳过，不扫描、不调用 AI
             continue
         if state.attempts(tid) >= config.MAX_ATTEMPTS:
             continue
@@ -126,7 +168,8 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
 
         logger.info("[%s] 楼主「%s」《%s》开始扫描回复", tid, author, title)
         try:
-            matches = scan_thread_posts(client, tid, max_pages=config.SCAN_POST_PAGES)
+            matches = scan_thread_posts(client, tid, max_pages=config.SCAN_POST_PAGES,
+                                        self_uid=self_uid)
         except TiebaError as exc:
             if "限流" in str(exc):
                 logger.warning("[%s] 触发限流，本轮提前结束：%s", tid, exc)
@@ -141,11 +184,26 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
             logger.info("[%s] 未发现广告回复", tid)
             continue
 
-        names = [m["username"] for m in matches]
-        content = build_warning(names)
+        names, categories = analyze_matches(matches)
+        # 前置已确认该帖未提醒过，直接用第一个命中的类别发
+        category = categories[0]
+        content = build_warning(category, names, matches[0]["content"])
 
         if dry_run:
             logger.info("[dry-run] 本应发提醒: %s", content)
+            continue
+
+        # 防重复兜底：帖子里已有类似提醒（不限账号）就跳过（state.json 丢失时兜底）
+        # marker 用提醒文案固定特征词，任何账号发的相似提醒都能识别
+        marker = "别误杀我"
+        try:
+            already = find_existing_warning(client, tid, marker,
+                                            max_pages=config.SCAN_POST_PAGES)
+        except TiebaError as exc:
+            logger.warning("[%s] 自检已发状态失败: %s", tid, exc)
+            already = False
+        if already:
+            state.mark_warned(tid, names, category)
             continue
 
         state.bump_attempt(tid)
@@ -155,24 +213,47 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
 
         ok, msg = post_reply(config.FORUM, tid, content)
         if ok:
-            state.mark_warned(tid, names)
+            state.mark_warned(tid, names, category)
             warned += 1
             last_reply_at[0] = time.time()
-            logger.info("[%s] 提醒已发出(%d/%d): %s", tid, warned, config.MAX_WARN_PER_DAY, msg)
+            logger.info("[%s] 提醒已发出(%d/%d, %s): %s", tid, warned, config.MAX_WARN_PER_DAY, category, msg)
             time.sleep(config.MIN_REPLY_INTERVAL)
         else:
             logger.error("[%s] 回复失败: %s", tid, msg)
     return warned
 
 
+def print_stats(state: StateStore) -> None:
+    """打印历史发帖统计。"""
+    total = state.total_warned()
+    today = state.warned_today_count()
+    print("======== 提醒统计 ========")
+    print(f"历史累计已发: {total} 条")
+    print(f"今天已发:     {today} 条")
+    by_day = state.warned_by_day()
+    if by_day:
+        print("按天分布:")
+        for day, count in by_day.items():
+            print(f"  {day}  {count} 条")
+    else:
+        print("（暂无记录）")
+    print("==========================")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="笔记本吧广告号提醒机器人")
     parser.add_argument("--check-login", action="store_true", help="验证 Cookie 后退出")
     parser.add_argument("--once", action="store_true", help="只跑一轮后退出")
+    parser.add_argument("--stats", action="store_true", help="打印历史提醒统计后退出")
     parser.add_argument("--interval", type=int, default=None, help="覆盖巡检间隔(秒)")
     args = parser.parse_args()
 
     setup_logging()
+
+    if args.stats:
+        print_stats(StateStore())
+        sys.exit(0)
+
     try:
         client = TiebaClient(config.BDUSS, config.STOKEN)
     except TiebaError as exc:
@@ -199,6 +280,8 @@ def main() -> None:
     dry_run = config.DRY_RUN
     if dry_run:
         logger.warning("当前为试运行模式(DRY_RUN=True)，只检测不会真的发帖")
+    logger.info("历史累计已发提醒 %d 条（今天 %d 条）",
+                state.total_warned(), state.warned_today_count())
     logger.info("开始巡检《%s》，每日提醒上限 %d 条", config.FORUM, config.MAX_WARN_PER_DAY)
 
     interval = args.interval or config.POLL_INTERVAL

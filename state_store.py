@@ -38,12 +38,25 @@ class StateStore:
                       f, ensure_ascii=False, indent=2)
         os.replace(tmp, self.path)
 
-    def is_warned(self, tid) -> bool:
-        return str(tid) in self._warned
+    def is_warned(self, tid, category: str = "通用") -> bool:
+        """该帖子是否已提醒过（任何类别都算，保证一个帖子只提醒一次）。
 
-    def mark_warned(self, tid, names) -> None:
+        兼容旧版数据：既匹配纯 tid 记录，也匹配新版 tid:类别 记录。
+        """
+        key = str(tid)
+        prefix = key + ":"
+        for k in self._warned:
+            if k == key or k.startswith(prefix):
+                return True
+        return False
+
+    def mark_warned(self, tid, names, category: str = "通用") -> None:
         with self._lock:
-            self._warned[str(tid)] = {"names": names, "at": int(time.time())}
+            key = f"{str(tid)}:{category}"
+            self._warned[key] = {
+                "tid": str(tid), "category": category,
+                "names": names, "at": int(time.time()),
+            }
             self._save()
 
     def attempts(self, tid) -> int:
@@ -62,3 +75,15 @@ class StateStore:
             if time.strftime("%Y-%m-%d", time.localtime(entry.get("at", 0))) == today:
                 count += 1
         return count
+
+    def total_warned(self) -> int:
+        """历史累计发出提醒的总条数。"""
+        return len(self._warned)
+
+    def warned_by_day(self) -> dict:
+        """按天统计发出的提醒条数，返回 {日期: 条数}，按日期排序。"""
+        days = {}
+        for entry in self._warned.values():
+            day = time.strftime("%Y-%m-%d", time.localtime(entry.get("at", 0)))
+            days[day] = days.get(day, 0) + 1
+        return dict(sorted(days.items()))

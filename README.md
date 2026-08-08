@@ -70,22 +70,25 @@ config.py 里 `DRY_RUN = True` 默认开启，日志里出现 `[dry-run] 本应�
 ## 正式运行
 
 ```bash
-.venv/bin/python main.py           # 持续巡检，默认每 5 分钟一轮
+.venv/bin/python main.py           # 持续巡检，默认每 30 秒一轮
 .venv/bin/python main.py --once    # 只跑一轮
+.venv/bin/python main.py --stats   # 查看历史累计发了多少条提醒（含按天分布）
 ```
 
 ## 常用配置项（config.py）
 
 | 配置 | 说明 | 默认 |
 | --- | --- | --- |
-| `POLL_INTERVAL` | 每轮巡检间隔（秒） | 300 |
+| `POLL_INTERVAL` | 每轮巡检间隔（秒） | 30 |
+| `MAX_PAGES` | 每次从吧内扫前几页主题帖（约 13 条/页 ≈ 128 候选） | 10 |
 | `THREAD_FRESH_HOURS` | 只处理最近 N 小时有回复的帖子 | 6 |
 | `SCAN_POST_PAGES` | 每个帖子最多扫多少页回复 | 3 |
-| `MAX_WARN_PER_DAY` | 每天最多发提醒条数 | 10 |
-| `MIN_REPLY_INTERVAL` | 两次提醒的最小间隔（秒） | 600 |
+| `MAX_WARN_PER_DAY` | 每天最多发提醒条数 | 512 |
+| `MIN_REPLY_INTERVAL` | 两次提醒的最小间隔（秒） | 5 |
 | `MAX_ATTEMPTS` | 同一帖子最多尝试几次 | 3 |
 | `DRY_RUN` | 试运行开关 | True |
 | `WARNING_TEMPLATES` | 提醒文案（`{names}` 会被替换为广告号用户名） | — |
+| `TEMPLATE_CTA` | 末尾引导吧友私信反馈的话（用于统计帮到多少人） | 可关：置空字符串 |
 
 检测规则都在 [detector.py](detector.py) 的 `USERNAME_STRONG` / `CONTENT_HIGH` / `CONTENT_MED`
 里，遇到新话术直接在列表里加词即可。
