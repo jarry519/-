@@ -9,13 +9,16 @@
 定时扫描笔记本吧最近有回复的帖子（按最新回复排序）
         │
         ▼
-  过滤掉：置顶帖 / 自己发的帖子 / 人机自己开的引流帖（楼主用户名或标题含广告特征）
+  过滤掉：置顶帖 / 自己发的帖子 / 已提醒过的帖子 / 人机自己开的引流帖（楼主用户名或标题含广告特征）
         │
         ▼
-  逐帖扫描回复（跳过楼主自己楼层），用关键词打分识别广告号（修机/师傅/维修/加V/私聊…）
+  逐帖扫描回复（跳过楼主自己楼层），关键词初筛广告特征（修机师傅 / 关注里的师傅 / 华强北 / 加V…）
         │
         ▼
-  命中 → 在该帖下用自己的账号回复一条提醒（默认 DRY_RUN，先只检测）
+  DeepSeek AI 最终裁决是否为广告（配了 API 时；不配则按关键词打分判定）
+        │
+        ▼
+  命中 → 用 AI（或模板）生成提醒文案，在该帖下回复一条（默认 DRY_RUN，先只检测）
 ```
 
 > 技术备注：读取用客户端接口 `c.tieba.baidu.com`（现在对**所有请求**都要求签名，签名方式为
@@ -42,6 +45,24 @@ STOKEN = "你的STOKEN值"
 
 > ⚠️ BDUSS 等于账号的登录凭证，等于密码。**config.py 已被 .gitignore 排除**，
 > 不会提交到 git，但也请勿发到网上或转发给别人。
+
+## 配置 DeepSeek API（可选，推荐）
+
+识别广告和生成文案可以交给 DeepSeek AI 来做（效果更好、误报更少）。**不配置也能运行**，
+纯关键词打分 + 模板文案模式。
+
+1. 到 [platform.deepseek.com](https://platform.deepseek.com/) 注册并申请一个 API Key。
+2. 填入 config.py：
+
+```python
+# config.py
+DEEPSEEK_API_KEY = "sk-你的key"
+```
+
+3. 各开关默认已开启，不想用 AI 就把 `USE_AI_DETECT` / `USE_AI_REPLY` 改成 `False`。
+
+> ⚠️ DeepSeek 按调用量收费，开启后会产生少量费用（每个帖子最多复核 `AI_CONFIRM_MAX` 条）。
+> 同样，API Key 属于凭证，**config.py 不会提交到 git**，请勿外泄。
 
 ## 第二步：安装依赖（用 venv）
 
@@ -86,8 +107,14 @@ config.py 里 `DRY_RUN = True` 默认开启，日志里出现 `[dry-run] 本应�
 | `MAX_WARN_PER_DAY` | 每天最多发提醒条数 | 512 |
 | `MIN_REPLY_INTERVAL` | 两次提醒的最小间隔（秒） | 5 |
 | `MAX_ATTEMPTS` | 同一帖子最多尝试几次 | 3 |
+| `DEEPSEEK_API_KEY` | DeepSeek API Key（留空则纯关键词+模板） | "" |
+| `DEEPSEEK_MODEL` | DeepSeek 模型名 | deepseek-chat |
+| `USE_AI_DETECT` | 用 AI 复核有嫌疑的回复是否为广告 | True |
+| `USE_AI_REPLY` | 用 AI 生成提醒文案（失败回退模板） | True |
+| `AI_CONFIRM_MAX` | 每个帖子最多用 AI 复核的回复数 | 10 |
 | `DRY_RUN` | 试运行开关 | True |
-| `WARNING_TEMPLATES` | 提醒文案（`{names}` 会被替换为广告号用户名） | — |
+| `WARNING_BY_KEYWORD` | 不同关键词类别的专属文案（华强北/关注/修机…） | — |
+| `WARNING_TEMPLATES` | 通用提醒文案（`{names}` 会被替换为广告号用户名） | — |
 | `TEMPLATE_CTA` | 末尾引导吧友私信反馈的话（用于统计帮到多少人） | 可关：置空字符串 |
 
 检测规则都在 [detector.py](detector.py) 的 `USERNAME_STRONG` / `CONTENT_HIGH` / `CONTENT_MED`
@@ -96,7 +123,7 @@ config.py 里 `DRY_RUN = True` 默认开启，日志里出现 `[dry-run] 本应�
 ## 风险提示（重要）
 
 - **回帖接口高风险**：发帖走 aiotieba 的 `add_post`，官方标注「高频率调用可能导致账号
-  永久封禁屏蔽」。已内置每日上限(10)和发帖间隔(10 分钟)，仍强烈建议：先用小号试跑、
+  永久封禁屏蔽」。已内置每日上限(512)和发帖间隔(5 秒)，仍强烈建议：先用小号试跑、
   用 `DRY_RUN` 观察检测效果、不要随意调高 `MAX_WARN_PER_DAY`。
 - **Cookie 会过期**：BDUSS/STOKEN 失效后 `--check-login` 会报错，重新抓取即可。
 - **接口可能变动**：贴吧接口和签名算法可能随时调整，关注 [aiotieba](https://aiotieba.cc)
