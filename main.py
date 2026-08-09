@@ -19,6 +19,7 @@ import logging
 import random
 import sys
 import time
+from logging.handlers import TimedRotatingFileHandler
 
 import config
 from detector import clean_html, find_existing_warning, is_suspicious_thread, scan_thread_posts
@@ -29,12 +30,15 @@ logger = logging.getLogger("main")
 
 
 def setup_logging() -> None:
+    # 每 12 小时轮转一次，只保留最近 1 份旧日志（约 24 小时量），更老的自动删除
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[
             logging.StreamHandler(sys.stdout),
-            logging.FileHandler("protect.log", encoding="utf-8"),
+            TimedRotatingFileHandler(
+                "protect.log", when="h", interval=12, backupCount=1, encoding="utf-8"
+            ),
         ],
     )
 
@@ -64,12 +68,15 @@ def build_warning(category: str, names: list, ad_content: str = "") -> str:
 
     开启 USE_AI_REPLY 且有广告内容时，用 DeepSeek 生成正文（失败回退模板）；
     否则用对应类别的模板文案。通用类别用兜底模板，专属类别用对应文案。
+    无论哪种方式，都会确保在正文中点名发广告的账号。
     """
+    names_clean = [n for n in names if n]
+    names_str = "、".join(names_clean) or "这些广告号"
     body = ""
     if getattr(config, "USE_AI_REPLY", False) and ad_content:
         try:
             from ai_client import generate_warning
-            body = generate_warning(ad_content, "、".join(n for n in names if n) or "这些广告号", category)
+            body = generate_warning(ad_content, names_str, category)
         except Exception as exc:
             logger.warning("AI 生成文案失败，回退模板: %s", exc)
             body = ""
@@ -79,7 +86,10 @@ def build_warning(category: str, names: list, ad_content: str = "") -> str:
         else:
             templates = config.WARNING_BY_KEYWORD.get(category) or config.WARNING_TEMPLATES
         template = random.choice(templates)
-        body = template.format(names="、".join(n for n in names if n) or "这些广告号")
+        body = template.format(names=names_str)
+    # 点名兜底：正文没提到任何广告账号时，开头强制点名
+    if names_clean and not any(n in body for n in names_clean):
+        body = f"发广告的是：{names_str}。{body}"
     suffix = getattr(config, "TEMPLATE_SUFFIX", "")
     cta = getattr(config, "TEMPLATE_CTA", "")
     text = body + (suffix if suffix else "")
@@ -103,15 +113,21 @@ def collect_candidates(client: TiebaClient, self_uid: int = 0) -> list:
     for pn in range(1, config.MAX_PAGES + 1):
         try:
             page = client.get_forum_threads(config.FORUM, pn=pn, rn=30)
+            threads.extend(page)
         except TiebaError as exc:
             if "限流" in str(exc):
                 logger.warning("拉取帖子列表触发限流，本轮提前结束: %s", exc)
             else:
                 logger.error("拉取帖子列表失败(第%d页): %s", pn, exc)
             break
+        try:
+            # 手机端列表能看到电脑端不返回的"隐藏帖"，合并去重覆盖更全
+            page_mob = client.get_forum_threads_mobile(config.FORUM, pn=pn, rn=30)
+            threads.extend(page_mob)
+        except TiebaError as exc:
+            logger.warning("手机端列表失败(第%d页): %s", pn, exc)
         if not page:
             break
-        threads.extend(page)
         time.sleep(random.uniform(0.8, 1.5))
 
     now = time.time()
@@ -130,13 +146,39 @@ def collect_candidates(client: TiebaClient, self_uid: int = 0) -> list:
         if now - last > config.THREAD_FRESH_HOURS * 3600:  # 太久没人回
             continue
         candidates.append(thread)
-    logger.info("候选帖子 %d 个（近 %d 小时有新回复）", len(candidates), config.THREAD_FRESH_HOURS)
+
+    # 手动指定的隐藏帖（列表/搜索不到，但知道 tid 就能直接拉取），优先处理。
+    # 同样只处理 THREAD_FRESH_HOURS 内有新回复的，避免浪费资源。
+    extra_ids = getattr(config, "EXTRA_TIDS", []) or []
+    extra_candidates = []
+    for raw in extra_ids:
+        try:
+            tid = int(raw)
+        except (TypeError, ValueError):
+            logger.warning("EXTRA_TIDS 含非法 tid: %r", raw)
+            continue
+        if tid in seen:
+            continue
+        seen.add(tid)
+        last = client.get_thread_last_time(tid)
+        if last and now - last > config.THREAD_FRESH_HOURS * 3600:
+            logger.info("隐藏帖 %s 最后回复已超过 %d 小时，从 EXTRA_TIDS 清除（如需彻底移除请同时删 config.py 中的该 tid）",
+                        tid, config.THREAD_FRESH_HOURS)
+            if raw in config.EXTRA_TIDS:
+                config.EXTRA_TIDS.remove(raw)
+            continue
+        extra_candidates.append({"id": tid, "title": "", "_author_name": "", "is_top": False})
+        logger.info("加入手动指定隐藏帖 tid=%s", tid)
+    candidates = extra_candidates + candidates
+
+    logger.info("候选帖子 %d 个（近 %d 小时有新回复 + 手动指定）", len(candidates), config.THREAD_FRESH_HOURS)
     return candidates
 
 
 def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
     """巡检一轮，返回实际发出提醒的数量。"""
     warned = 0
+    skipped_warned = 0
     last_reply_at = [0.0]  # 用列表便于闭包内修改
     try:
         self_uid = client.get_self_id()
@@ -159,6 +201,7 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
         author = thread.get("_author_name") or ""
 
         if state.is_warned(tid):  # 已提醒过的帖子直接跳过，不扫描、不调用 AI
+            skipped_warned += 1
             continue
         if state.attempts(tid) >= config.MAX_ATTEMPTS:
             continue
@@ -220,6 +263,8 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
             time.sleep(config.MIN_REPLY_INTERVAL)
         else:
             logger.error("[%s] 回复失败: %s", tid, msg)
+    if skipped_warned:
+        logger.info("本轮跳过已提醒过的帖子 %d 个（识别到了但无需重复发）", skipped_warned)
     return warned
 
 

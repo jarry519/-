@@ -15,6 +15,7 @@ import random
 import string
 import time
 from typing import List, Optional, Tuple
+from urllib.parse import quote
 
 import requests
 
@@ -180,6 +181,45 @@ class TiebaClient:
             thread["_author_name"] = user_map.get(thread.get("author_id"), "")
         return threads
 
+    MOBILE_FRS_URL = "https://tieba.baidu.com/mg/f/getFrsData"
+
+    def get_forum_threads_mobile(self, fname: str, pn: int = 1, rn: int = 30) -> List[dict]:
+        """手机端贴吧列表接口，能看到电脑端列表不返回的"隐藏帖"。
+
+        返回结构与 get_forum_threads 一致（含 id/title/is_top/author_id/last_time_int/_author_name），
+        方便上层直接合并去重。
+        """
+        headers = {
+            "User-Agent": ("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+                           "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"),
+            "Referer": f"https://tieba.baidu.com/f?kw={quote(fname)}",
+            "Cookie": self._cookie_str(),
+        }
+        params = {
+            "kw": fname, "rn": str(rn), "pn": str(pn), "is_good": "0", "cid": "0",
+            "sort_type": "1", "fr": "", "default_pro": "1", "only_thread_list": "0",
+            "eqid": "", "refer": "tieba.baidu.com",
+        }
+        data = self._request_json("GET", self.MOBILE_FRS_URL, params=params, headers=headers)
+        if not _ok(data.get("errno")):
+            raise TiebaError(f"手机端列表失败: {data.get('errmsg') or data}")
+        threads = (data.get("data") or {}).get("thread_list") or []
+        out = []
+        for t in threads:
+            author = t.get("author") or {}
+            tid = t.get("id") or t.get("tid")
+            if not tid:
+                continue
+            out.append({
+                "id": tid,
+                "title": t.get("title") or "",
+                "is_top": t.get("is_top"),
+                "author_id": author.get("id"),
+                "last_time_int": t.get("last_time_int"),
+                "_author_name": author.get("name_show") or author.get("name") or "",
+            })
+        return out
+
     def get_fid(self, fname: str) -> int:
         """获取贴吧 fid（拉一次列表自动缓存）。"""
         if fname not in self._fid_cache:
@@ -204,6 +244,27 @@ class TiebaClient:
             post["_author_name"] = user_map.get(post.get("author_id"), "")
         total_pages = int((result.get("page") or {}).get("total_page") or 1)
         return posts, total_pages
+
+    def get_thread_last_time(self, tid: int) -> int:
+        """获取主题帖最后回复时间（unix 秒），失败返回 0。
+
+        用于隐藏帖的新鲜度判断：多页帖子最多拉第 5 页取楼层时间近似，
+        避免对超长帖过度请求。
+        """
+        try:
+            posts, total_pages = self.get_thread_posts(tid, pn=1, rn=30)
+            if not posts:
+                return 0
+            last_pn = min(total_pages, 5)
+            if last_pn > 1:
+                posts, _ = self.get_thread_posts(tid, pn=last_pn, rn=30)
+            for post in reversed(posts):
+                t = int(post.get("time") or 0)
+                if t:
+                    return t
+        except Exception as exc:
+            logger.warning("获取帖子最后回复时间失败 tid=%s: %s", tid, exc)
+        return 0
 
     # ---------- 回复 ----------
     def reply_thread(self, fname: str, tid: int, content: str, fallback_app: bool = True) -> Tuple[bool, str]:

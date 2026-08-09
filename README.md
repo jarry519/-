@@ -101,12 +101,13 @@ config.py 里 `DRY_RUN = True` 默认开启，日志里出现 `[dry-run] 本应�
 | 配置 | 说明 | 默认 |
 | --- | --- | --- |
 | `POLL_INTERVAL` | 每轮巡检间隔（秒） | 30 |
-| `MAX_PAGES` | 每次从吧内扫前几页主题帖（约 13 条/页 ≈ 128 候选） | 10 |
-| `THREAD_FRESH_HOURS` | 只处理最近 N 小时有回复的帖子 | 6 |
+| `MAX_PAGES` | 每次从吧内扫前几页主题帖（约 30 条/页 ≈ 960 候选） | 32 |
+| `THREAD_FRESH_HOURS` | 只处理最近 N 小时有回复的帖子（广告可能晚到，无广告帖每轮仍会重扫） | 3 |
 | `SCAN_POST_PAGES` | 每个帖子最多扫多少页回复 | 3 |
 | `MAX_WARN_PER_DAY` | 每天最多发提醒条数 | 512 |
 | `MIN_REPLY_INTERVAL` | 两次提醒的最小间隔（秒） | 5 |
 | `MAX_ATTEMPTS` | 同一帖子最多尝试几次 | 3 |
+| `EXTRA_TIDS` | 手动指定的隐藏帖 tid 列表（手机端列表接口已能自动发现大部分隐藏帖，此选项作为兜底，仍扫不到时手动补充） | [] |
 | `DEEPSEEK_API_KEY` | DeepSeek API Key（留空则纯关键词+模板） | "" |
 | `DEEPSEEK_MODEL` | DeepSeek 模型名 | deepseek-chat |
 | `USE_AI_DETECT` | 用 AI 复核有嫌疑的回复是否为广告 | True |
