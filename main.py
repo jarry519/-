@@ -20,6 +20,7 @@ import random
 import sys
 import time
 from logging.handlers import TimedRotatingFileHandler
+from typing import Optional
 
 import config
 from detector import clean_html, find_existing_warning, is_suspicious_thread, scan_thread_posts
@@ -63,36 +64,51 @@ def analyze_matches(matches: list) -> tuple:
     return names, categories
 
 
-def build_warning(category: str, names: list, ad_content: str = "") -> str:
+def _ensure_names(text: str, names_clean: list) -> str:
+    """点名兜底：文案里缺了哪个广告账号就在开头补全，确保点名不出错。"""
+    missing = [n for n in names_clean if n not in text]
+    if missing:
+        text = f"发广告的是：{'、'.join(missing)}。{text}"
+    return text
+
+
+def build_warning(category: str, names: list, ad_content: str = "",
+                  recent_texts: Optional[list] = None) -> str:
     """按广告类别生成提醒文案。
 
-    开启 USE_AI_REPLY 且有广告内容时，用 DeepSeek 生成正文（失败回退模板）；
-    否则用对应类别的模板文案。通用类别用兜底模板，专属类别用对应文案。
-    无论哪种方式，都会确保在正文中点名发广告的账号。
+    开启 USE_AI_REPLY 且有广告内容时，整条回复由 DeepSeek 生成（不再拼接固定
+    后缀/CTA，避免每条都一个模子）；AI 未启用或生成失败时回退类别模板 + 固定后缀/CTA。
+    recent_texts: 最近发过的文案，传给 AI 让它换说法、避免重复。
+    无论哪种方式，最后都会确保点出全部广告账号（缺谁补谁）。
     """
     names_clean = [n for n in names if n]
     names_str = "、".join(names_clean) or "这些广告号"
-    body = ""
+    ai_body = ""
     if getattr(config, "USE_AI_REPLY", False) and ad_content:
         try:
             from ai_client import generate_warning
-            body = generate_warning(ad_content, names_str, category)
+            ai_body = generate_warning(ad_content, names_str, category, recent_texts)
         except Exception as exc:
             logger.warning("AI 生成文案失败，回退模板: %s", exc)
-            body = ""
-    if not body:
-        if category == "通用":
-            templates = config.WARNING_TEMPLATES
-        else:
-            templates = config.WARNING_BY_KEYWORD.get(category) or config.WARNING_TEMPLATES
-        template = random.choice(templates)
-        body = template.format(names=names_str)
-    # 点名兜底：正文没提到任何广告账号时，开头强制点名
-    if names_clean and not any(n in body for n in names_clean):
-        body = f"发广告的是：{names_str}。{body}"
+            ai_body = ""
+    if ai_body:
+        # AI 全权写完整条回复：只做点名兜底，不加固定后缀/CTA
+        return _ensure_names(ai_body, names_clean)
+    # ---- 模板兜底（AI 未启用或生成失败）----
+    if category == "通用":
+        templates = config.WARNING_TEMPLATES
+    else:
+        templates = config.WARNING_BY_KEYWORD.get(category) or config.WARNING_TEMPLATES
+    template = random.choice(templates)
+    body = _ensure_names(template.format(names=names_str), names_clean)
     suffix = getattr(config, "TEMPLATE_SUFFIX", "")
     cta = getattr(config, "TEMPLATE_CTA", "")
-    text = body + (suffix if suffix else "")
+    text = body
+    if suffix:
+        try:  # 支持 {no} 随机数占位符，让每条文案带随机差异，防被系统识别为机器人
+            text += suffix.format(no=random.randint(1, 999), names=names_str)
+        except (KeyError, ValueError):
+            text += suffix
     if cta:
         text += cta
     return text
@@ -167,9 +183,17 @@ def collect_candidates(client: TiebaClient, self_uid: int = 0) -> list:
             if raw in config.EXTRA_TIDS:
                 config.EXTRA_TIDS.remove(raw)
             continue
-        extra_candidates.append({"id": tid, "title": "", "_author_name": "", "is_top": False})
+        extra_candidates.append({"id": tid, "title": "", "_author_name": "",
+                                 "is_top": False, "last_time_int": last})
         logger.info("加入手动指定隐藏帖 tid=%s", tid)
     candidates = extra_candidates + candidates
+
+    # 每轮扫描上限：候选按最新回复排序，优先处理最活跃的前 N 个（手动指定帖已排在最前，优先保留）
+    max_scan = getattr(config, "MAX_SCAN_PER_ROUND", 0)
+    if max_scan and len(candidates) > max_scan:
+        logger.info("候选帖子 %d 个，本轮仅扫描最活跃的前 %d 个（MAX_SCAN_PER_ROUND）",
+                    len(candidates), max_scan)
+        candidates = candidates[:max_scan]
 
     logger.info("候选帖子 %d 个（近 %d 小时有新回复 + 手动指定）", len(candidates), config.THREAD_FRESH_HOURS)
     return candidates
@@ -179,7 +203,17 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
     """巡检一轮，返回实际发出提醒的数量。"""
     warned = 0
     skipped_warned = 0
+    skipped_suspicious = 0
+    skipped_attempts = 0
+    skipped_no_new = 0
+    scanned = 0
+    ad_found = 0
     last_reply_at = [0.0]  # 用列表便于闭包内修改
+    # 每轮定时清理 state.json 里的过期记录，防止无限占存储
+    removed = state.prune_old(getattr(config, "STATE_RETENTION_HOURS", 24 * 7))
+    if removed:
+        logger.info("state.json 清理旧记录 %d 条（保留最近 %d 小时）",
+                    removed, config.STATE_RETENTION_HOURS)
     try:
         self_uid = client.get_self_id()
     except Exception as exc:
@@ -195,18 +229,39 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
             return False
         return True
 
-    for thread in collect_candidates(client, self_uid):
+    candidates = collect_candidates(client, self_uid)
+    for thread in candidates:
         tid = thread["id"]
         title = clean_html(thread.get("title") or "")[:60]
         author = thread.get("_author_name") or ""
 
-        if state.is_warned(tid):  # 已提醒过的帖子直接跳过，不扫描、不调用 AI
-            skipped_warned += 1
-            continue
+        # 已提醒过的帖子：先验证提醒是否还在帖子里，在才跳过。
+        # 提醒可能被系统删除（删了就是没提醒过），此时解除标记重新扫描处理。
+        if state.is_warned(tid):
+            marker = "别误杀我"
+            try:
+                still_warned = find_existing_warning(client, tid, marker,
+                                                     max_pages=config.SCAN_POST_PAGES)
+            except TiebaError as exc:
+                logger.warning("[%s] 校验旧提醒失败: %s", tid, exc)
+                still_warned = True  # 校验失败时保守跳过，避免重复发提醒
+            if still_warned:
+                skipped_warned += 1
+                continue
+            logger.info("[%s] 原提醒疑似已被系统删除，解除标记并重新处理该帖", tid)
+            state.clear_warned(tid)
         if state.attempts(tid) >= config.MAX_ATTEMPTS:
+            skipped_attempts += 1
             continue
         if is_suspicious_thread(thread):
+            skipped_suspicious += 1
             logger.info("[%s] 楼主「%s」疑似广告号，跳过该帖: %s", tid, author, title)
+            continue
+
+        # 上一轮扫过、且这轮没有新回复的帖子直接跳过（上次记录的最后回复时间未变）
+        last_reply = int(thread.get("last_time_int") or 0)
+        if last_reply and state.last_scan_time(tid) == last_reply:
+            skipped_no_new += 1
             continue
 
         logger.info("[%s] 楼主「%s」《%s》开始扫描回复", tid, author, title)
@@ -221,16 +276,21 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
             time.sleep(random.uniform(1, 2))
             continue
 
+        if last_reply:  # 扫描成功后才记录，避免失败时被误跳过
+            state.mark_scanned(tid, last_reply)
         time.sleep(random.uniform(0.5, 1.5))  # 扫描节奏，避免突刺
 
+        scanned += 1
         if not matches:
             logger.info("[%s] 未发现广告回复", tid)
             continue
 
+        ad_found += 1
         names, categories = analyze_matches(matches)
         # 前置已确认该帖未提醒过，直接用第一个命中的类别发
         category = categories[0]
-        content = build_warning(category, names, matches[0]["content"])
+        content = build_warning(category, names, matches[0]["content"],
+                                state.get_recent_warning_texts())
 
         if dry_run:
             logger.info("[dry-run] 本应发提醒: %s", content)
@@ -257,14 +317,17 @@ def run_once(client: TiebaClient, state: StateStore, dry_run: bool) -> int:
         ok, msg = post_reply(config.FORUM, tid, content)
         if ok:
             state.mark_warned(tid, names, category)
+            state.add_warning_text(content)  # 记录已发文案，供 AI 后续生成时避免重复
             warned += 1
             last_reply_at[0] = time.time()
             logger.info("[%s] 提醒已发出(%d/%d, %s): %s", tid, warned, config.MAX_WARN_PER_DAY, category, msg)
             time.sleep(config.MIN_REPLY_INTERVAL)
         else:
             logger.error("[%s] 回复失败: %s", tid, msg)
-    if skipped_warned:
-        logger.info("本轮跳过已提醒过的帖子 %d 个（识别到了但无需重复发）", skipped_warned)
+    logger.info("本轮成果：候选 %d 帖 → 扫描 %d 帖，发现广告回复 %d 帖，发出提醒 %d 条。"
+                "跳过明细：已提醒 %d、无新回复 %d、可疑楼主 %d、尝试过多 %d",
+                len(candidates), scanned, ad_found, warned,
+                skipped_warned, skipped_no_new, skipped_suspicious, skipped_attempts)
     return warned
 
 

@@ -9,13 +9,14 @@
 定时扫描笔记本吧最近有回复的帖子（按最新回复排序）
         │
         ▼
-  过滤掉：置顶帖 / 自己发的帖子 / 已提醒过的帖子 / 人机自己开的引流帖（楼主用户名或标题含广告特征）
+  过滤掉：置顶帖 / 自己发的帖子 / 已提醒过且提醒仍存在的帖子 / 人机自己开的引流帖 / 上轮扫过且无新回复的帖子
         │
         ▼
-  逐帖扫描回复（跳过楼主自己楼层），关键词初筛广告特征（修机师傅 / 关注里的师傅 / 华强北 / 加V…）
+  逐帖扫描回复（跳过楼主自己楼层），AI 模式下把整帖回复一次性交给 DeepSeek
+  判定哪些是广告（每帖只调 1 次 AI，上下文更全）；关键词模式下则关键词初筛 + 可疑逐条 AI 复核
         │
         ▼
-  DeepSeek AI 最终裁决是否为广告（配了 API 时；不配则按关键词打分判定）
+  DeepSeek AI 判定是否命中广告（配了 API 时；不配则按关键词打分判定）
         │
         ▼
   命中 → 用 AI（或模板）生成提醒文案，在该帖下回复一条（默认 DRY_RUN，先只检测）
@@ -102,21 +103,24 @@ config.py 里 `DRY_RUN = True` 默认开启，日志里出现 `[dry-run] 本应�
 | --- | --- | --- |
 | `POLL_INTERVAL` | 每轮巡检间隔（秒） | 30 |
 | `MAX_PAGES` | 每次从吧内扫前几页主题帖（约 30 条/页 ≈ 960 候选） | 32 |
+| `MAX_SCAN_PER_ROUND` | 每轮最多扫描的帖子数（取最新回复最活跃的前 N 个；0=不限制） | 50 |
 | `THREAD_FRESH_HOURS` | 只处理最近 N 小时有回复的帖子（广告可能晚到，无广告帖每轮仍会重扫） | 3 |
 | `SCAN_POST_PAGES` | 每个帖子最多扫多少页回复 | 3 |
 | `MAX_WARN_PER_DAY` | 每天最多发提醒条数 | 512 |
 | `MIN_REPLY_INTERVAL` | 两次提醒的最小间隔（秒） | 5 |
 | `MAX_ATTEMPTS` | 同一帖子最多尝试几次 | 3 |
+| `STATE_RETENTION_HOURS` | state.json 定期清理时长（超过即清除旧记录，`--stats` 也只统计这段时间） | 168 |
 | `EXTRA_TIDS` | 手动指定的隐藏帖 tid 列表（手机端列表接口已能自动发现大部分隐藏帖，此选项作为兜底，仍扫不到时手动补充） | [] |
 | `DEEPSEEK_API_KEY` | DeepSeek API Key（留空则纯关键词+模板） | "" |
 | `DEEPSEEK_MODEL` | DeepSeek 模型名 | deepseek-chat |
-| `USE_AI_DETECT` | 用 AI 复核有嫌疑的回复是否为广告 | True |
-| `USE_AI_REPLY` | 用 AI 生成提醒文案（失败回退模板） | True |
+| `USE_AI_DETECT` | 用 AI 判定广告：AI 模式下每帖整帖回复一次判定；关键词模式下复核可疑回复 | True |
+| `USE_AI_REPLY` | 用 AI 生成整条提醒文案（不再拼固定后缀/CTA，每条都不同；失败回退模板） | True |
+| `USE_KEYWORD_DETECT` | 关键词打分系统：`True`=关键词初筛+仅可疑送 AI；`False`=所有回复全部交给 AI 判定（AI 不可用则按非广告） | True |
 | `AI_CONFIRM_MAX` | 每个帖子最多用 AI 复核的回复数 | 10 |
 | `DRY_RUN` | 试运行开关 | True |
 | `WARNING_BY_KEYWORD` | 不同关键词类别的专属文案（华强北/关注/修机…） | — |
 | `WARNING_TEMPLATES` | 通用提醒文案（`{names}` 会被替换为广告号用户名） | — |
-| `TEMPLATE_CTA` | 末尾引导吧友私信反馈的话（用于统计帮到多少人） | 可关：置空字符串 |
+| `TEMPLATE_CTA` | 模板兜底时追加的引导语（AI 写文案时不会用）；可关：置空字符串 | — |
 
 检测规则都在 [detector.py](detector.py) 的 `USERNAME_STRONG` / `CONTENT_HIGH` / `CONTENT_MED`
 里，遇到新话术直接在列表里加词即可。
